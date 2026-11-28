@@ -1,16 +1,16 @@
--- GAME ASSISTANT v1.10.6 (optimized)
+-- GAME ASSISTANT v1.11 LITE (max FPS)
+-- Качество 1 = минимум вызовов draw (макс FPS), 2 = средне, 3 = всё
 
--- ===== LOCAL CACHE (быстрее, чем обращение к глобалам) =====
 local sqrt, sin, cos, abs = math.sqrt, math.sin, math.cos, math.abs
 local floor, min, max, pi, deg = math.floor, math.min, math.max, math.pi, math.deg
 local atan2 = math.atan2 or math.atan
 local fmt = string.format
+local sort = table.sort
 
 local d_line, d_rect, d_circle, d_text =
     draw.line, draw.rect, draw.circle, draw.text
 local w2s = draw.world_to_screen
 
--- ===== HELPERS =====
 local function clamp(v, lo, hi)
     if v < lo then return lo end
     if v > hi then return hi end
@@ -21,30 +21,25 @@ local function is_number(v)
     return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
 end
 
-local function number_or(v, fallback)
+local function number_or(v, fb)
     if is_number(v) then return v end
-    return fallback
+    return fb
 end
 
 -- ===== SETTINGS =====
-local esp_enabled, wh_enabled, info_enabled = true, true, true
-local offscreen_enabled, skeleton_enabled = true, true
-local chams_enabled, bot_2d_enabled = true, true
-local aimbot_enabled, fov_circle_enabled = false, true
-local watermark_enabled = true
-
-local hat_enabled = true
+local quality = 1
+local esp_max_dist = 150
+local esp_enabled, skeleton_enabled, chams_enabled = true, true, true
+local bot_2d_enabled, offscreen_enabled, info_enabled = false, true, true
+local watermark_enabled, ammo_hud_enabled = false, true
+local hat_enabled = false
 local hat_r, hat_g, hat_b = 218, 174, 91
 local esp_r, esp_g, esp_b = 0, 220, 255
-
 local glitch_enabled, glitch_strength, glitch_phase = false, 5, 0
-local ammo_hud_enabled = true
+local snow_enabled, snow_count, snow_speed_multiplier = false, 15, 1.0
+local snow, snow_yaw, snow_pitch, snow_shift_x, snow_shift_y = {}, nil, nil, 0, 0
 
-local snow_enabled, snow_count, snow_speed_multiplier = true, 46, 1.0
-local snow = {}
-local snow_yaw, snow_pitch = nil, nil
-local snow_shift_x, snow_shift_y = 0, 0
-
+local aimbot_enabled, fov_circle_enabled = false, true
 local aim_fov, aim_smooth = 300, 0.3
 local aim_target_head, aim_visible_only = true, true
 local aim_offset = 1.21
@@ -56,297 +51,198 @@ local bhop_enabled, air_jumps_enabled, air_jumps_count = false, false, 1
 local air_control_enabled, airstrafe_enabled, airstrafe_power = false, false, 30
 local edge_jump_enabled = false
 
-local MAX_DRAWN = 12      -- максимум ботов с полной отрисовкой за кадр
-local drawn_count = 0
 local TELEGRAM_TEXT = "t.me/+YzyCx_OerhUzZDQy"
+local MAX_DRAWN = { 6, 10, 16 } -- лимит ботов по качеству
+
+local anim_clock, frame_id = 0, 0
 
 -- ===== MOVEMENT =====
 local MOVEMENT_IDS = {
-    airjump = 59, air_control = 61, jump_power = 62,
-    air_jumps = 65, airstrafe = 122, airstrafe_power = 150, edge_jump = 761
+    airjump = 59, air_control = 61, air_jumps = 65,
+    airstrafe = 122, airstrafe_power = 150, edge_jump = 761
 }
-
 local movement_original, movement_applied = {}, {}
-
-for name, id in pairs(MOVEMENT_IDS) do
-    movement_original[name] = cheat.get(id)
-end
+for name, id in pairs(MOVEMENT_IDS) do movement_original[name] = cheat.get(id) end
 
 local function movement_set(name, value)
     local id = MOVEMENT_IDS[name]
     if not id or type(value) ~= "number" then return end
-    if movement_applied[name] == value then return end -- не спамим override
+    if movement_applied[name] == value then return end
     cheat.override(id, value)
     movement_applied[name] = value
 end
 
 local function movement_restore(name)
-    local original = movement_original[name]
-    if type(original) == "number" then movement_set(name, original) end
+    local o = movement_original[name]
+    if type(o) == "number" then movement_set(name, o) end
 end
 
 local function update_movement()
     if bhop_enabled then
-        movement_set("airjump", 1)
-        movement_set("air_jumps", 10)
+        movement_set("airjump", 1); movement_set("air_jumps", 10)
     elseif air_jumps_enabled then
         movement_set("airjump", 1)
         movement_set("air_jumps", floor(clamp(air_jumps_count, 1, 10)))
     else
-        movement_restore("airjump")
-        movement_restore("air_jumps")
+        movement_restore("airjump"); movement_restore("air_jumps")
     end
 
     if air_control_enabled then movement_set("air_control", 1)
     else movement_restore("air_control") end
 
     if airstrafe_enabled then
-        movement_set("airstrafe", 1)
-        movement_set("airstrafe_power", airstrafe_power)
+        movement_set("airstrafe", 1); movement_set("airstrafe_power", airstrafe_power)
     else
-        movement_restore("airstrafe")
-        movement_restore("airstrafe_power")
+        movement_restore("airstrafe"); movement_restore("airstrafe_power")
     end
 
     if edge_jump_enabled then movement_set("edge_jump", 1)
     else movement_restore("edge_jump") end
 end
 
--- ===== BOT ANIMATION =====
-local bot_anim = {}
-local anim_clock = 0
-local frame_id = 0
+-- ===== PER-BOT CACHE (анимация + готовые строки) =====
+local bots = {}
 
-local function player_key(p, index)
-    if p and p.uid ~= nil then return tostring(p.uid) end
-    return "player_" .. tostring(index)
+local function get_bot(p, index)
+    local key = p.uid ~= nil and p.uid or ("p" .. index)
+    local s = bots[key]
+    if not s then
+        s = { px = 0, py = 0, pz = 0, phase = 0, speed = 0, hp = -1, label = "", init = false }
+        bots[key] = s
+    end
+    s.seen = frame_id
+    return s
 end
 
-local function is_crouching(p)
-    return p.crouching == true or p.is_crouching == true
-        or p.ducking == true or p.is_ducking == true
-        or p.crouched == true or p.stance == "crouch" or p.stance == "crouched"
+local function bot_label(s, p, hp)
+    if s.hp ~= hp then -- строку пересобираем только при смене HP
+        s.hp = hp
+        s.label = tostring(p.name or "BOT") .. " | " .. fmt("%.0f", hp) .. " HP"
+    end
+    return s.label
 end
 
-local function update_bot_animation(p, index)
-    local key = player_key(p, index)
+local function bot_motion(s, p)
     local x, y, z = number_or(p.x, nil), number_or(p.y, nil), number_or(p.z, nil)
-    local crouching = is_crouching(p)
-
-    if not (x and y and z) then
-        return { phase = anim_clock, moving = false, crouching = crouching }
-    end
-
-    local state = bot_anim[key]
-    if not state then
-        state = { x = x, y = y, z = z, phase = 0, speed = 0 }
-        bot_anim[key] = state
-    end
-    state.seen = frame_id
-
-    local dx, dy, dz = x - state.x, y - state.y, z - state.z
-    local distance = sqrt(dx * dx + dy * dy + dz * dz)
-
-    state.x, state.y, state.z = x, y, z
-    state.speed = state.speed * 0.65 + distance * 0.35
-
-    local moving = state.speed > 0.015
-    if moving then
-        state.phase = state.phase + clamp(state.speed * 8, 0.08, 0.9)
-    end
-
-    -- переиспользуем таблицу, чтобы не плодить мусор каждый кадр
-    local out = state.out
-    if not out then out = {}; state.out = out end
-    out.phase, out.moving, out.crouching = state.phase, moving, crouching
-    return out
+    if not (x and y and z) then return false end
+    if not s.init then s.px, s.py, s.pz, s.init = x, y, z, true end
+    local dx, dy, dz = x - s.px, y - s.py, z - s.pz
+    s.px, s.py, s.pz = x, y, z
+    s.speed = s.speed * 0.65 + sqrt(dx * dx + dy * dy + dz * dz) * 0.35
+    local moving = s.speed > 0.015
+    if moving then s.phase = s.phase + clamp(s.speed * 8, 0.08, 0.9) end
+    return moving
 end
 
--- чистим записи ботов, которых давно нет (утечка памяти в оригинале)
-local function cleanup_bot_anim()
-    for key, state in pairs(bot_anim) do
-        if frame_id - (state.seen or 0) > 120 then
-            bot_anim[key] = nil
+local function cleanup_bots()
+    for k, s in pairs(bots) do
+        if frame_id - s.seen > 120 then bots[k] = nil end
+    end
+end
+
+-- ===== DRAW PARTS =====
+local function draw_hat(cx, head_y, h, r, g, b, full)
+    local bw = clamp(h * 0.19, 7, 24)
+    local hh = bw * 0.58
+    local by = head_y - 2
+    local py = by - hh
+    local half = bw * 0.88
+    d_line(cx, py, cx - half, by, r * 0.42, g * 0.42, b * 0.42, 255, 2)
+    d_line(cx, py, cx + half, by, r * 0.42, g * 0.42, b * 0.42, 255, 2)
+    d_line(cx - bw, by + 1, cx + bw, by + 1, r, g, b, 255, 2)
+    if full then
+        for i = 1, 3 do
+            local t = i / 4
+            local hw, yy = half * t, py + hh * t
+            d_line(cx - hw, yy, cx + hw, yy, r, g, b, 255, 1.5)
         end
     end
 end
 
--- ===== DRAW: HAT =====
-local function draw_chinese_hat(cx, head_y, player_height, r, g, b, alpha)
-    if not (is_number(cx) and is_number(head_y) and is_number(player_height))
-        or player_height < 8 then
-        return
-    end
-
-    local brim_w = clamp(player_height * 0.19, 7, 24)
-    local hat_h = brim_w * 0.58
-    local brim_y = head_y - 2
-    local peak_y = brim_y - hat_h
-
-    local dr, dg, db = r * 0.42, g * 0.42, b * 0.42
-    local half = brim_w * 0.88
-
-    d_line(cx, peak_y, cx - half, brim_y, dr, dg, db, alpha, 2)
-    d_line(cx, peak_y, cx + half, brim_y, dr, dg, db, alpha, 2)
-
-    if player_height < 70 then -- LOD: далеко -> 3 линии вместо ~14
-        d_line(cx - brim_w, brim_y + 1, cx + brim_w, brim_y + 1, r, g, b, alpha, 2)
-        return
-    end
-
-    for band = 1, 3 do
-        local t = band / 4
-        local hw = half * t
-        local by = peak_y + hat_h * t
-        d_line(cx - hw, by, cx + hw, by, r, g, b, alpha, 1.5)
-    end
-
-    local px, py = cx - brim_w, brim_y + 1
-    for i = 1, 8 do
-        local t = i / 8
-        local nx = cx - brim_w + brim_w * 2 * t
-        local n = (nx - cx) / brim_w
-        local ny = brim_y + 2.5 * (1 - n * n)
-        d_line(px, py, nx, ny, dr, dg, db, alpha, 2)
-        px, py = nx, ny
-    end
-
-    d_line(cx - brim_w * 0.72, brim_y + 1, cx + brim_w * 0.72, brim_y + 1, r, g, b, alpha, 1)
-end
-
--- ===== DRAW: 2D BOT =====
-local function draw_bot_2d(cx, head_y, feet_y, r, g, b, alpha, anim)
+local function draw_bot_2d(cx, head_y, feet_y, r, g, b, moving, phase, crouch)
     local h = feet_y - head_y
-    if not is_number(h) or h < 8 then return end
+    local hr = clamp(h * 0.075, 3, 10)
+    local sy = head_y + h * (crouch and 0.31 or 0.24)
+    local hip = head_y + h * (crouch and 0.69 or 0.60)
+    local tw = h * 0.19
+    local sw = h * 0.17
+    local leg = max(3, feet_y - hip)
+    local arm = h * 0.25
+    local sw_a = moving and sin(phase + pi) * 0.17 or 0
+    local aw = max(2, h * 0.055)
+    local lw = max(2, h * 0.065)
+    local stride = moving and sin(phase) * leg * (crouch and 0.12 or 0.25) or 0
+    local knee = hip + leg * (crouch and 0.45 or 0.52)
+    local hand_dx = arm * sin(sw_a + 0.35)
+    local hand_y = sy + arm * (crouch and 0.75 or 1) * cos(sw_a)
 
-    local crouch = anim.crouching
-    local head_radius = clamp(h * 0.075, 3, 10)
-    local shoulder_y = head_y + h * (crouch and 0.31 or 0.24)
-    local hip_y = head_y + h * (crouch and 0.69 or 0.60)
-    local torso_w = h * 0.19
-    local shoulder_w = h * 0.17
-    local leg_len = max(3, feet_y - hip_y)
-    local arm_len = h * 0.25
-    local phase = anim.phase or 0
-    local moving = anim.moving
-
-    local arm_swing = moving and sin(phase + pi) * 0.17 or 0
-
-    d_circle(cx, head_y + head_radius, head_radius, r, g, b, alpha, true, 1)
-    d_rect(cx - torso_w * 0.5, shoulder_y, torso_w, max(2, hip_y - shoulder_y),
-        r, g, b, alpha, true, 0, 1)
-
-    -- руки (lhy == rhy, считаем один раз)
-    local arm_drop = arm_len * (crouch and 0.75 or 1)
-    local hand_dx = arm_len * sin(arm_swing + 0.35)
-    local hand_y = shoulder_y + arm_drop * cos(arm_swing)
-    local arm_w = max(2, h * 0.055)
-    d_line(cx - shoulder_w, shoulder_y, cx - shoulder_w - hand_dx, hand_y, r, g, b, alpha, arm_w)
-    d_line(cx + shoulder_w, shoulder_y, cx + shoulder_w + hand_dx, hand_y, r, g, b, alpha, arm_w)
-
-    -- ноги
-    local stride = moving and sin(phase) * leg_len * (crouch and 0.12 or 0.25) or 0
-    local knee_y = hip_y + leg_len * (crouch and 0.45 or 0.52)
-    local leg_w = max(2, h * 0.065)
-    local lx = cx - torso_w * 0.22
-    local rx = cx + torso_w * 0.22
-
-    d_line(lx, hip_y, lx + stride, knee_y, r, g, b, alpha, leg_w)
-    d_line(lx + stride, knee_y, lx + stride * 1.35, feet_y, r, g, b, alpha, leg_w)
-    d_line(rx, hip_y, rx - stride, knee_y, r, g, b, alpha, leg_w)
-    d_line(rx - stride, knee_y, rx - stride * 1.35, feet_y, r, g, b, alpha, leg_w)
-end
-
--- ===== DRAW: GLITCH =====
-local function draw_glitch_box(cx, top, box_w, box_h)
-    local off = glitch_strength
-    local x = cx - box_w / 2
-    if floor(anim_clock * 10) % 2 == 0 then
-        d_rect(x - off, top, box_w, box_h, 255, 35, 75, 190, false, 0, 2)
-        d_rect(x + off, top, box_w, box_h, 0, 220, 255, 190, false, 0, 2)
-    else
-        d_rect(x + off, top, box_w, box_h, 255, 35, 75, 190, false, 0, 2)
-        d_rect(x - off, top, box_w, box_h, 0, 220, 255, 190, false, 0, 2)
-    end
+    d_circle(cx, head_y + hr, hr, r, g, b, 220, true, 1)
+    d_rect(cx - tw * 0.5, sy, tw, max(2, hip - sy), r, g, b, 220, true, 0, 1)
+    d_line(cx - sw, sy, cx - sw - hand_dx, hand_y, r, g, b, 220, aw)
+    d_line(cx + sw, sy, cx + sw + hand_dx, hand_y, r, g, b, 220, aw)
+    local lx, rx = cx - tw * 0.22, cx + tw * 0.22
+    d_line(lx, hip, lx + stride, knee, r, g, b, 220, lw)
+    d_line(lx + stride, knee, lx + stride * 1.35, feet_y, r, g, b, 220, lw)
+    d_line(rx, hip, rx - stride, knee, r, g, b, 220, lw)
+    d_line(rx - stride, knee, rx - stride * 1.35, feet_y, r, g, b, 220, lw)
 end
 
 local function draw_glitch_effect(w, h)
     glitch_phase = glitch_phase + 1
     if floor(glitch_phase / 3) % 4 == 0 then return end
-
-    for i = 1, 5 do
+    for i = 1, 3 do
         local y = (i * 97 + glitch_phase * 3) % h
         d_rect(0, y, w, 1 + (i % 2), 0, 220, 255, 24, true, 0)
-        if i % 2 == 0 then
-            d_rect(0, (y + 3) % h, w, 1, 255, 30, 75, 22, true, 0)
-        end
     end
-
-    local side = glitch_strength * 2
-    d_rect(0, 0, side, h, 255, 20, 70, 24, true, 0)
-    d_rect(w - side, 0, side, h, 0, 220, 255, 24, true, 0)
 end
 
 -- ===== SNOW =====
-local function make_snowflake(i)
-    return {
-        x = (i * 73.17) % 1,
-        y = (i * 37.91) % 1,
-        size = 1 + (i % 3) * 0.65,
-        speed = 0.0015 + (i % 5) * 0.00055,
-        drift = ((i % 7) - 3) * 0.00012
-    }
-end
-
 local function set_snow_count(count)
-    count = floor(clamp(tonumber(count) or 46, 0, 200))
-    if count == #snow then return end -- ничего не меняем, если число то же
-
-    while #snow < count do snow[#snow + 1] = make_snowflake(#snow + 1) end
+    count = floor(clamp(tonumber(count) or 15, 0, 100))
+    if count == #snow then return end
+    while #snow < count do
+        local i = #snow + 1
+        snow[i] = {
+            x = (i * 73.17) % 1, y = (i * 37.91) % 1,
+            size = 1 + (i % 3) * 0.65,
+            speed = 0.0015 + (i % 5) * 0.00055,
+            drift = ((i % 7) - 3) * 0.00012
+        }
+    end
     while #snow > count do snow[#snow] = nil end
-    snow_count = count
 end
 
 local function draw_snow(w, h)
     local yaw, pitch = camera.get_angles()
-
     if is_number(yaw) and is_number(pitch) then
-        if snow_yaw ~= nil and snow_pitch ~= nil then
-            local dyaw = (yaw - snow_yaw + 180) % 360 - 180
-            snow_shift_x = (snow_shift_x - dyaw * 2.2) % w
+        if snow_yaw ~= nil then
+            snow_shift_x = (snow_shift_x - ((yaw - snow_yaw + 180) % 360 - 180) * 2.2) % w
             snow_shift_y = (snow_shift_y + (pitch - snow_pitch) * 2) % h
         end
         snow_yaw, snow_pitch = yaw, pitch
     end
-
-    local sx, sy, mul = snow_shift_x, snow_shift_y, snow_speed_multiplier
     for i = 1, #snow do
         local f = snow[i]
-        local fy = f.y + f.speed * mul
+        local fy = f.y + f.speed * snow_speed_multiplier
         local fx = f.x + f.drift
-
         if fy > 1 then fy = -0.02 end
         if fx > 1 then fx = 0 elseif fx < 0 then fx = 1 end
         f.x, f.y = fx, fy
-
-        d_circle((fx * w + sx) % w, (fy * h + sy) % h, f.size, 225, 240, 255, 190, true, 1)
+        d_circle((fx * w + snow_shift_x) % w, (fy * h + snow_shift_y) % h,
+            f.size, 225, 240, 255, 190, true, 1)
     end
 end
 
--- ===== AMMO HUD =====
-local function draw_ammo_hud(w, h, me)
-    local ammo = number_or(me.ammo, nil)
-    if ammo == nil then return end
-    local reserve = number_or(me.reserve, nil)
+-- ===== HUD (строки кэшируются, обновляются раз в 6 кадров) =====
+local hud = { info = "", ammo_s = "", res_s = "", speed_s = "", hp_s = "" }
 
-    local pw, ph = 170, 66
-    local x, y = w - pw - 18, h - ph - 18
-
-    d_rect(x, y, pw, ph, 12, 16, 25, 220, true, 7)
-    d_rect(x, y, 3, ph, esp_r, esp_g, esp_b, 255, true, 0)
-    d_text(x + 13, y + 8, "AMMUNITION", 180, 195, 210, 255, 0.8)
-    d_text(x + 13, y + 27, tostring(floor(ammo)), 255, 255, 255, 255, 1.5)
-    d_text(x + 65, y + 31, reserve and ("/ " .. floor(reserve)) or "/ --", 150, 175, 195, 255, 1)
+local function update_hud_cache(me)
+    hud.hp_s = "HP: " .. fmt("%.0f", number_or(me.hp, 0))
+    hud.ammo_s = "Ammo: " .. fmt("%.0f", number_or(me.ammo, 0)) .. " / " .. fmt("%.0f", number_or(me.reserve, 0))
+    hud.speed_s = "Speed: " .. fmt("%.0f", number_or(me.speed, 0))
+    hud.big_ammo = tostring(floor(number_or(me.ammo, 0)))
+    local rs = number_or(me.reserve, nil)
+    hud.res_s = rs and ("/ " .. floor(rs)) or "/ --"
 end
 
 -- ===== AIM HELPERS =====
@@ -358,43 +254,39 @@ local function aim_point(p)
 end
 
 local function valid_target(p)
-    return p and p.enemy and number_or(p.hp, 0) > 0
-        and (not aim_visible_only or p.visible)
+    return p and p.enemy and number_or(p.hp, 0) > 0 and (not aim_visible_only or p.visible)
 end
 
 -- ===== TICK =====
 local function on_tick()
+    ui.label("perf_menu", "--- ПРОИЗВОДИТЕЛЬНОСТЬ ---")
+    quality = floor(ui.slider("quality", "Качество (1=макс FPS, 3=всё)", 1, 3, 1))
+    esp_max_dist = ui.slider("esp_dist", "ESP: Макс. дистанция", 20, 500, 150)
+
     ui.label("visuals_menu", "--- VISUALS ---")
     esp_enabled = ui.checkbox("esp", "ESP: Рамки", true)
-    skeleton_enabled = ui.checkbox("skel", "ESP: Скелет", true)
-    chams_enabled = ui.checkbox("chams", "ESP: Заливка", true)
-    bot_2d_enabled = ui.checkbox("bot_2d", "ESP: 2D модель ботов", true)
-    wh_enabled = ui.checkbox("wh", "Wallhack", true)
-    offscreen_enabled = ui.checkbox("offscreen", "ESP: Стрелки", true)
+    skeleton_enabled = ui.checkbox("skel", "ESP: Скелет (кач. 2+)", true)
+    chams_enabled = ui.checkbox("chams", "ESP: Заливка (кач. 2+)", true)
+    bot_2d_enabled = ui.checkbox("bot_2d", "ESP: 2D модель (кач. 3)", false)
+    offscreen_enabled = ui.checkbox("offscreen", "ESP: Стрелки (кач. 2+)", true)
+    hat_enabled = ui.checkbox("hat_enabled", "Шляпы (кач. 2+)", false)
     info_enabled = ui.checkbox("info", "Инфо панель", true)
-    watermark_enabled = ui.checkbox("watermark", "Watermark Telegram", true)
+    watermark_enabled = ui.checkbox("watermark", "Watermark Telegram", false)
+    ammo_hud_enabled = ui.checkbox("ammo_hud", "Показывать патроны", true)
 
-    ui.label("hat_menu", "--- CHINESE HAT ---")
-    hat_enabled = ui.checkbox("hat_enabled", "Шляпы: Включить", true)
+    ui.label("color_menu", "--- ЦВЕТА ---")
     hat_r = ui.slider("hat_red", "Шляпы: Красный", 0, 255, 218)
     hat_g = ui.slider("hat_green", "Шляпы: Зелёный", 0, 255, 174)
     hat_b = ui.slider("hat_blue", "Шляпы: Синий", 0, 255, 91)
-
-    ui.label("esp_color_menu", "--- ESP COLOR ---")
     esp_r = ui.slider("esp_red", "ESP: Красный", 0, 255, 0)
     esp_g = ui.slider("esp_green", "ESP: Зелёный", 0, 255, 220)
     esp_b = ui.slider("esp_blue", "ESP: Синий", 0, 255, 255)
 
-    ui.label("glitch_menu", "--- GLITCH EFFECT ---")
+    ui.label("fx_menu", "--- ЭФФЕКТЫ (кач. 3) ---")
     glitch_enabled = ui.checkbox("glitch_enabled", "Glitch: Включить", false)
-    glitch_strength = ui.slider("glitch_strength", "Glitch: Сила смещения", 1, 20, 5)
-
-    ui.label("ammo_menu", "--- AMMO HUD ---")
-    ammo_hud_enabled = ui.checkbox("ammo_hud", "Показывать патроны", true)
-
-    ui.label("snow_menu", "--- SNOW ---")
-    snow_enabled = ui.checkbox("snow_2d", "Снег: Включить", true)
-    snow_count = ui.slider("snow_count", "Снег: Количество частиц", 0, 200, 20)
+    glitch_strength = ui.slider("glitch_strength", "Glitch: Сила", 1, 20, 5)
+    snow_enabled = ui.checkbox("snow_2d", "Снег: Включить", false)
+    snow_count = ui.slider("snow_count", "Снег: Количество", 0, 100, 15)
     snow_speed_multiplier = ui.slider("snow_speed", "Снег: Скорость", 0.1, 5, 1)
     set_snow_count(snow_count)
 
@@ -409,20 +301,19 @@ local function on_tick()
 
     ui.label("rcs_menu", "--- RCS ---")
     rcs_enabled = ui.checkbox("rcs_on", "RCS: Включить", false)
-    rcs_pull = ui.slider("rcs_pull", "RCS: Сила компенсации", 0.1, 3, 0.5)
+    rcs_pull = ui.slider("rcs_pull", "RCS: Сила", 0.1, 3, 0.5)
 
-    ui.label("movement_menu", "--- MOVEMENT v1.10.6 ---")
-    bhop_enabled = ui.checkbox("movement_bhop", "Bunny Hop: Включить (10 Air Jumps)", false)
-    air_jumps_enabled = ui.checkbox("movement_air_jumps", "Air Jump: Включить", false)
+    ui.label("movement_menu", "--- MOVEMENT ---")
+    bhop_enabled = ui.checkbox("movement_bhop", "Bunny Hop (10 Air Jumps)", false)
+    air_jumps_enabled = ui.checkbox("movement_air_jumps", "Air Jump", false)
     air_jumps_count = ui.slider("movement_air_jumps_count", "Air Jump: Количество", 1, 10, 1)
-    air_control_enabled = ui.checkbox("movement_air_control", "Air Control: Включить", false)
-    airstrafe_enabled = ui.checkbox("movement_airstrafe", "Air Strafe: Включить", false)
+    air_control_enabled = ui.checkbox("movement_air_control", "Air Control", false)
+    airstrafe_enabled = ui.checkbox("movement_airstrafe", "Air Strafe", false)
     airstrafe_power = ui.slider("movement_airstrafe_power", "Air Strafe: Сила", 0, 100, 30)
-    edge_jump_enabled = ui.checkbox("movement_edge_jump", "Edge Jump: Включить", false)
+    edge_jump_enabled = ui.checkbox("movement_edge_jump", "Edge Jump", false)
     update_movement()
 
     ui.label("fun_menu", "--- GAME ACTIONS ---")
-
     local in_match = game.in_match()
 
     if ui.button("kill_all_btn", "УБИТЬ ВСЕХ БОТОВ") and in_match then
@@ -454,7 +345,6 @@ local function on_tick()
     local me = game.local_player()
     if not me then return end
 
-    -- RCS
     local ammo = number_or(me.ammo, nil)
     if rcs_enabled then
         if ammo and last_ammo > 0 and ammo < last_ammo and ammo >= 0 then
@@ -465,11 +355,7 @@ local function on_tick()
         last_ammo = ammo or 0
     end
 
-    -- AIMBOT
-    if not (aimbot_enabled and in_match) then
-        locked_uid = nil
-        return
-    end
+    if not (aimbot_enabled and in_match) then locked_uid = nil; return end
 
     local mx, my, mz = number_or(me.cam_x, nil), number_or(me.cam_y, nil), number_or(me.cam_z, nil)
     if not (mx and my and mz) then return end
@@ -477,135 +363,113 @@ local function on_tick()
     local players = game.players() or {}
     local w, h = draw.screen_size()
     local cx, cy = w / 2, h / 2
-
-    -- один проход: ищем залоченную цель И ближайшего кандидата одновременно
     local target, locked_target = nil, nil
-    local best_d2 = aim_fov * aim_fov
+    local best = aim_fov * aim_fov
 
     for i = 1, #players do
         local p = players[i]
         if valid_target(p) then
-            if locked_uid and p.uid == locked_uid then
-                locked_target = p
-                break
-            end
-
+            if locked_uid and p.uid == locked_uid then locked_target = p; break end
             local tx, ty, tz = aim_point(p)
             if is_number(tx) and is_number(ty) and is_number(tz) then
                 local sx, sy, on = w2s(tx, ty, tz)
                 if on and is_number(sx) and is_number(sy) then
                     local dx, dy = sx - cx, sy - cy
-                    local d2 = dx * dx + dy * dy -- без sqrt
-                    if d2 < best_d2 then
-                        best_d2 = d2
-                        target = p
-                    end
+                    local d2 = dx * dx + dy * dy
+                    if d2 < best then best = d2; target = p end
                 end
             end
         end
     end
 
     target = locked_target or target
-    if not target then
-        locked_uid = nil
-        return
-    end
+    if not target then locked_uid = nil; return end
     locked_uid = target.uid
 
     local tx, ty, tz = aim_point(target)
     if not (is_number(tx) and is_number(ty) and is_number(tz)) then return end
 
     local dx, dy, dz = tx - mx, ty - my, tz - mz
-    local target_yaw = deg(atan2(dx, dz))
-    local target_pitch = -deg(atan2(dy, sqrt(dx * dx + dz * dz))) + aim_offset
+    local tyaw = deg(atan2(dx, dz))
+    local tpitch = -deg(atan2(dy, sqrt(dx * dx + dz * dz))) + aim_offset
+    local cyaw, cpitch = camera.get_angles()
+    if not (is_number(cyaw) and is_number(cpitch)) then return end
 
-    local cur_yaw, cur_pitch = camera.get_angles()
-    if not (is_number(cur_yaw) and is_number(cur_pitch)) then return end
-
-    local delta_yaw = (target_yaw - cur_yaw + 180) % 360 - 180
-    local delta_pitch = target_pitch - cur_pitch
-
-    if abs(delta_yaw) > 0.5 or abs(delta_pitch) > 0.5 then
-        camera.add_angles(delta_yaw * aim_smooth, delta_pitch * aim_smooth)
+    local dyaw = (tyaw - cyaw + 180) % 360 - 180
+    local dpitch = tpitch - cpitch
+    if abs(dyaw) > 0.5 or abs(dpitch) > 0.5 then
+        camera.add_angles(dyaw * aim_smooth, dpitch * aim_smooth)
     end
 end
 
--- ===== DRAW =====
+-- ===== ESP =====
+local cand = {}
+local function by_dist(a, b) return a.d < b.d end
+
 local function draw_enemy(p, i, w, h)
     local px, py, pz = number_or(p.x, nil), number_or(p.y, nil), number_or(p.z, nil)
+    local hxw, hyw, hzw = number_or(p.head_x, nil), number_or(p.head_y, nil), number_or(p.head_z, nil)
     if not (px and py and pz) then return end
 
     local fx, fy, fon = w2s(px, py, pz)
 
-    -- стрелки за экраном (переиспользуем fx/fy, без повторного w2s)
-    if offscreen_enabled and p.on_screen == false and not fon
+    if quality >= 2 and offscreen_enabled and not fon and p.on_screen == false
         and is_number(fx) and is_number(fy) then
         local ax, ay = clamp(fx, 30, w - 30), clamp(fy, 30, h - 30)
         d_circle(ax, ay, 15, esp_r, esp_g, esp_b, 200, false, 3)
-        d_text(ax, ay + 20, fmt("%.0f", number_or(p.dist, 0)) .. "m",
-            esp_r, esp_g, esp_b, 255, 0.8, true)
     end
 
-    local hxw, hyw, hzw = number_or(p.head_x, nil), number_or(p.head_y, nil), number_or(p.head_z, nil)
-    if not (hxw and hyw and hzw and fon) then return end
-
+    if not (fon and hxw and hyw and hzw) then return end
     local hx, hy, hon = w2s(hxw, hyw, hzw)
-    if not (hon and is_number(fx) and is_number(fy) and is_number(hx) and is_number(hy)) then
-        return
-    end
+    if not (hon and is_number(fx) and is_number(fy) and is_number(hx) and is_number(hy)) then return end
 
     local top, bottom = min(hy, fy), max(hy, fy)
     local box_h = bottom - top
     if box_h < 4 then return end
 
-    if drawn_count >= MAX_DRAWN then return end
-    drawn_count = drawn_count + 1
-
     local r, g, b = esp_r, esp_g, esp_b
+    local s = get_bot(p, i)
 
-    if hat_enabled then
-        draw_chinese_hat(hx, top, box_h, hat_r, hat_g, hat_b, 255)
+    if quality >= 2 and hat_enabled and box_h > 25 then
+        draw_hat(hx, top, box_h, hat_r, hat_g, hat_b, quality >= 3 and box_h >= 70)
     end
 
-    if chams_enabled then
+    if quality >= 2 and chams_enabled then
         local bw = box_h * 0.4
         d_rect(hx - bw / 2, top, bw, box_h, r, g, b, 75, true, 0, 1)
     end
 
-    if bot_2d_enabled and box_h >= 60 then -- только вблизи
-        -- анимация считается только если она реально нужна
-        draw_bot_2d(hx, top, bottom, r, g, b, 220, update_bot_animation(p, i))
+    local used_2d = false
+    if quality >= 3 and bot_2d_enabled and box_h >= 60 then
+        local moving = bot_motion(s, p)
+        local crouch = p.crouching == true or p.ducking == true or p.stance == "crouch"
+        draw_bot_2d(hx, top, bottom, r, g, b, moving, s.phase, crouch)
+        used_2d = true
     end
 
-    if esp_enabled and wh_enabled then
+    if esp_enabled then
         local bw = box_h * 0.5
-        if glitch_enabled then draw_glitch_box(hx, top, bw, box_h) end
         d_rect(hx - bw / 2, top, bw, box_h, r, g, b, 255, false, 0, 2)
-        d_text(hx, top - 16,
-            tostring(p.name or "BOT") .. " | " .. fmt("%.0f", number_or(p.hp, 0)) .. " HP",
-            r, g, b)
+        d_text(hx, top - 16, bot_label(s, p, number_or(p.hp, 0)), r, g, b)
     end
 
-    if skeleton_enabled and not (bot_2d_enabled and box_h >= 60) then
+    if quality >= 2 and skeleton_enabled and not used_2d then
         d_line(hx, hy, fx, fy, r, g, b, 255, 1.5)
-        d_circle(hx, hy, max(5, box_h * 0.1), r, g, b, 255, false, 1.5)
-
-        local sy = hy + box_h * 0.2
-        local sw = box_h * 0.25
-        d_line(hx - sw, sy, hx + sw, sy, r, g, b, 255, 1.5)
     end
 end
 
+-- ===== DRAW =====
 local function on_draw()
     draw.clear()
 
     local w, h = draw.screen_size()
-    anim_clock = anim_clock + 0.08
     frame_id = frame_id + 1
-    drawn_count = 0
+    anim_clock = anim_clock + 0.08
 
-    if snow_enabled then draw_snow(w, h) end
-    if glitch_enabled then draw_glitch_effect(w, h) end
+    if quality >= 3 then
+        if snow_enabled then draw_snow(w, h) end
+        if glitch_enabled then draw_glitch_effect(w, h) end
+    end
 
     if aimbot_enabled and fov_circle_enabled then
         d_circle(w / 2, h / 2, aim_fov, esp_r, esp_g, esp_b, 100, false, 1.5)
@@ -614,18 +478,27 @@ local function on_draw()
     local me = game.local_player()
 
     if me then
+        if frame_id % 6 == 1 then update_hud_cache(me) end
+
         if info_enabled then
             d_rect(15, 15, 190, 145, 15, 15, 20, 210, true, 8)
-            d_text(25, 25, "ASSISTANT v1.10.6", esp_r, esp_g, esp_b, 255, 1.2)
-            d_text(25, 50, "HP: " .. fmt("%.0f", number_or(me.hp, 0)))
-            d_text(25, 68, "Ammo: " .. fmt("%.0f", number_or(me.ammo, 0))
-                .. " / " .. fmt("%.0f", number_or(me.reserve, 0)))
-            d_text(25, 86, "Speed: " .. fmt("%.0f", number_or(me.speed, 0)))
+            d_text(25, 25, "ASSISTANT v1.11 LITE", esp_r, esp_g, esp_b, 255, 1.2)
+            d_text(25, 50, hud.hp_s)
+            d_text(25, 68, hud.ammo_s)
+            d_text(25, 86, hud.speed_s)
             if locked_uid then d_text(25, 104, "LOCKED ON", 255, 0, 0, 255, 1) end
             if rcs_enabled then d_text(25, 122, "RCS ACTIVE", 0, 255, 0, 255, 1) end
         end
 
-        if ammo_hud_enabled then draw_ammo_hud(w, h, me) end
+        if ammo_hud_enabled and hud.big_ammo then
+            local pw, ph = 170, 66
+            local x, y = w - pw - 18, h - ph - 18
+            d_rect(x, y, pw, ph, 12, 16, 25, 220, true, 7)
+            d_rect(x, y, 3, ph, esp_r, esp_g, esp_b, 255, true, 0)
+            d_text(x + 13, y + 8, "AMMUNITION", 180, 195, 210, 255, 0.8)
+            d_text(x + 13, y + 27, hud.big_ammo, 255, 255, 255, 255, 1.5)
+            d_text(x + 65, y + 31, hud.res_s, 150, 175, 195, 255, 1)
+        end
     end
 
     if watermark_enabled then
@@ -634,20 +507,40 @@ local function on_draw()
         d_text(w - 207, 25, TELEGRAM_TEXT, esp_r, esp_g, esp_b, 255, 1)
     end
 
-    if game.in_match() then
-        local players = game.players() or {}
-        for i = 1, #players do
-            local p = players[i]
-            if p and p.enemy and number_or(p.hp, 0) > 0 then
-                draw_enemy(p, i, w, h)
+    if esp_enabled or skeleton_enabled or chams_enabled or hat_enabled
+        or bot_2d_enabled or offscreen_enabled then
+        if game.in_match() then
+            local players = game.players() or {}
+            local n = 0
+
+            for i = 1, #players do
+                local p = players[i]
+                if p and p.enemy and number_or(p.hp, 0) > 0 then
+                    local d = number_or(p.dist, 0)
+                    if d <= esp_max_dist then -- отсекаем далёких ботов сразу
+                        n = n + 1
+                        local c = cand[n]
+                        if not c then c = {}; cand[n] = c end
+                        c.p, c.i, c.d = p, i, d
+                    end
+                end
+            end
+            for k = n + 1, #cand do cand[k] = nil end
+
+            if n > 1 then sort(cand, by_dist) end -- ближние рисуются первыми
+
+            local limit = min(n, MAX_DRAWN[quality] or 6)
+            for k = 1, limit do
+                local c = cand[k]
+                draw_enemy(c.p, c.i, w, h)
             end
         end
     end
 
-    if frame_id % 300 == 0 then cleanup_bot_anim() end
+    if frame_id % 300 == 0 then cleanup_bots() end
 end
 
 cheat.on("tick", on_tick)
 cheat.on("draw", on_draw)
 
-cheat.notify("Game Assistant v1.10.6 loaded!")
+cheat.notify("Game Assistant v1.11 LITE loaded!")
