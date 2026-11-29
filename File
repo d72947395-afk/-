@@ -1,27 +1,24 @@
 --========================================================
--- GAME ASSISTANT v1.16 ULTRA (max FPS)
+-- GAME ASSISTANT v1.17 PURPLE (OPTIMIZED)
 -- Stand Chillow API
---========================================================
--- Главные изменения:
---  * меню свёрнуто по умолчанию (в свёрнутом виде 1 виджет вместо ~60 за тик)
---  * данные игроков копируются в Lua-таблицу раз в N кадров
---    (поля game.players() читаются не каждый кадр)
---  * отрисовка режется по качеству (1 = рамка + текст)
+-- FIXED DYNAMIC AIM OFFSET
+-- RADAR + EXPANDED HUD
+-- ANTI-AIM: RIGHT / LEFT / SPIN / JITTER  (БЛОК НЕ ИЗМЕНЁН)
 --========================================================
 
-local VERSION = "1.16 ULTRA"
+local VERSION = "1.17 PURPLE OPT"
 local TELEGRAM = "t.me/+YzyCx_OerhUzZDQy"
 local TESTER = "@anwild12"
 local CREATOR = "@Eotjzkwpriiirkdkwltlxkqltlflqpro"
 
 local TESTER_LINE = "ТЕСТЕР: " .. TESTER
 local CREATOR_LINE = "СОЗДАТЕЛЬ: " .. CREATOR
+local VERSION_LINE = "GAME ASSISTANT " .. VERSION
 local HUD_TITLE = "GAME ASSISTANT " .. VERSION
 local MENU_TITLE = "✦ GAME ASSISTANT | PURPLE " .. VERSION
-local VERSION_LINE = "GAME ASSISTANT " .. VERSION
 
-local sqrt, sin, cos, abs = math.sqrt, math.sin, math.cos, math.abs
-local floor, min, max, pi, deg = math.floor, math.min, math.max, math.pi, math.deg
+local sqrt, sin, cos, abs, rad = math.sqrt, math.sin, math.cos, math.abs, math.rad
+local floor, min, max, deg = math.floor, math.min, math.max, math.deg
 local sort = table.sort
 
 local d_line, d_rect, d_circle, d_text =
@@ -35,11 +32,10 @@ local w2s = draw.world_to_screen
 local menu_open = false
 local menu_page = 1
 
+-- VISUALS
 local esp_enabled = true
 local wallhack_enabled = true
-local skeleton_enabled = true
 local chams_enabled = true
-local bot2d_enabled = false
 local hat_enabled = false
 local offscreen_enabled = true
 local healthbar_enabled = true
@@ -55,13 +51,21 @@ local crosshair_enabled = false
 local max_distance = 1000
 local quality = 1
 local data_interval = 2
-local bot_size = 1.0
 
-local esp_head_enabled = true
-local esp_head_offset_x = 0
-local esp_head_offset_y = 0
-local esp_head_size = 7
+-- RADAR
+local radar_enabled = true
+local radar_size = 130
+local radar_range = 40
+local radar_x = 170
+local radar_y = 250
 
+-- EXPANDED HUD
+local expanded_hud_enabled = true
+local hud_show_target = true
+local hud_show_status = true
+local hud_show_resources = true
+
+-- AIM
 local aimbot_enabled = false
 local fov_circle_enabled = true
 local aim_smooth = 0.30
@@ -70,55 +74,103 @@ local aim_target_head = true
 local aim_visible_only = true
 local locked_uid = nil
 
-local AIM_MIN_DIST, AIM_MAX_DIST = 3.1, 32.2
-local AIM_OFF_MIN, AIM_OFF_MAX = 3.366, 0.240
-local AIM_DIST_RANGE = AIM_MAX_DIST - AIM_MIN_DIST
-local AIM_OFF_DELTA = AIM_OFF_MAX - AIM_OFF_MIN
+--========================================================
+-- DYNAMIC AIM OFFSET (LOCKED)
+--========================================================
+
+local dynamic_offset_enabled = true
+
+local aim_offset_min_distance = 3.1
+local aim_offset_max_distance = 32.2
+
+local aim_offset_min = 3.366
+local aim_offset_max = 0.240
+
+--========================================================
+-- ANTI-AIM (БЕЗ ИЗМЕНЕНИЙ)
+--========================================================
+
+local anti_aim_mode = "OFF"
+
+local anti_aim_angle = 90
+local anti_aim_spin_angle = 0
+local anti_aim_jitter_side = 1
+
+local ANTI_AIM_SPIN_INTERVAL = 0.2
+local ANTI_AIM_SPIN_STEP = 35
+
+local ANTI_AIM_JITTER_INTERVAL = 0.1
+local ANTI_AIM_JITTER_ANGLE = 90
+
+local anti_aim_next_update = 0
+local anti_aim_last_mode = "OFF"
+local anti_aim_last_offset = nil
+
+local yaw_offset_keys = {}
+
+--========================================================
+-- RCS
+--========================================================
 
 local rcs_enabled = false
 local rcs_pull = 0.5
 local last_ammo = 0
 
+-- MOVEMENT
 local airjump_enabled = false
 local air_control_enabled = false
 local airstrafe_enabled = false
 local edgejump_enabled = false
 local airstrafe_power = 1.0
 
-local custom_fov_enabled = false
-local custom_fov = 90
-local original_fov = nil
-local fov_was_changed = false
-local applied_fov = nil
-
+-- MISC
 local selected_bot = 1
 local bot_list = { "Нет доступных ботов" }
 local bot_uids = {}
 local last_bot_refresh = -100
 
+-- COLORS
 local esp_r, esp_g, esp_b = 190, 100, 255
 local visible_r, visible_g, visible_b = 255, 80, 120
-local skeleton_r, skeleton_g, skeleton_b = 210, 160, 255
 local watermark_r, watermark_g, watermark_b = 190, 100, 255
 
+-- SETTINGS
 local preset = 1
 local show_debug = false
 
 local MAX_DRAWN = { 4, 8, 14 }
-
 local tick_count, frame_id = 0, 0
+
+-- SNOW
+local snow = {}
+local snow_yaw, snow_pitch = nil, nil
+local snow_shift_x, snow_shift_y = 0, 0
+local SNOW_COUNT = 30
+
+for i = 1, SNOW_COUNT do
+    snow[i] = {
+        x = (i * 73.17) % 1,
+        y = (i * 37.91) % 1,
+        size = 1 + (i % 3) * 0.65,
+        speed = 0.0015 + (i % 5) * 0.00055,
+        drift = ((i % 7) - 3) * 0.00012
+    }
+end
 
 --========================================================
 -- HELPERS
 --========================================================
 
 local function is_number(v)
-    return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
+    return type(v) == "number"
+        and v == v
+        and v ~= math.huge
+        and v ~= -math.huge
 end
 
-local function num(v, fb)
+local function num(v, fallback)
     if is_number(v) then return v end
-    return fb
+    return fallback
 end
 
 local function clamp(v, lo, hi)
@@ -140,27 +192,200 @@ local function get_local()
 end
 
 local atan2 = math.atan2 or function(y, x)
-    if x > 0 then return math.atan(y / x)
-    elseif x < 0 and y >= 0 then return math.atan(y / x) + pi
-    elseif x < 0 and y < 0 then return math.atan(y / x) - pi
-    elseif x == 0 and y > 0 then return pi / 2
-    elseif x == 0 and y < 0 then return -pi / 2 end
+    if x > 0 then
+        return math.atan(y / x)
+    elseif x < 0 and y >= 0 then
+        return math.atan(y / x) + math.pi
+    elseif x < 0 and y < 0 then
+        return math.atan(y / x) - math.pi
+    elseif x == 0 and y > 0 then
+        return math.pi / 2
+    elseif x == 0 and y < 0 then
+        return -math.pi / 2
+    end
     return 0
 end
 
 --========================================================
--- SNAPSHOT: копия данных врагов (читаем game.players() раз в N кадров)
+-- ANTI-AIM: YAW OFFSET  (КОД ПОЛНОСТЬЮ СОХРАНЁН КАК В ОРИГИНАЛЕ)
+--========================================================
+
+local function get_yaw_offset_keys()
+    local list = cheat.list_settings() or {}
+    local keys = {}
+
+    for _, name in ipairs(list) do
+        if type(name) == "string"
+            and name:match("^p3mess%d+_yaw_offset$") then
+            table.insert(keys, name)
+        end
+    end
+
+    return keys
+end
+
+local function refresh_yaw_offset_keys()
+    yaw_offset_keys = get_yaw_offset_keys()
+end
+
+local function apply_yaw_offset(offset)
+    if #yaw_offset_keys == 0 then
+        refresh_yaw_offset_keys()
+    end
+
+    if #yaw_offset_keys == 0 then
+        return false
+    end
+
+    for _, key in ipairs(yaw_offset_keys) do
+        cheat.override(key, offset)
+    end
+
+    anti_aim_last_offset = offset
+    return true
+end
+
+local function set_anti_aim_mode(mode)
+    if mode ~= "OFF"
+        and mode ~= "RIGHT"
+        and mode ~= "LEFT"
+        and mode ~= "SPIN"
+        and mode ~= "JITTER" then
+        return
+    end
+
+    if anti_aim_mode == mode then
+        return
+    end
+
+    anti_aim_mode = mode
+    anti_aim_last_offset = nil
+
+    local now = cheat.time()
+
+    if mode == "SPIN" then
+        anti_aim_spin_angle = 0
+        anti_aim_next_update = now + ANTI_AIM_SPIN_INTERVAL
+
+    elseif mode == "JITTER" then
+        anti_aim_jitter_side = 1
+        anti_aim_next_update = now + ANTI_AIM_JITTER_INTERVAL
+    end
+
+    if mode == "OFF" then
+        anti_aim_last_mode = nil
+    end
+
+    cheat.notify("ANTI-AIM: " .. mode)
+end
+
+local function update_anti_aim()
+    if anti_aim_mode == "OFF" then
+        if anti_aim_last_mode ~= "OFF" then
+            -- Глобальный сброс overrides согласно доступному API.
+            cheat.reset_overrides()
+
+            anti_aim_last_mode = "OFF"
+            anti_aim_last_offset = nil
+        end
+
+        return
+    end
+
+    local now = cheat.time()
+    local offset = 0
+
+    if anti_aim_mode == "RIGHT" then
+        offset = -anti_aim_angle
+
+    elseif anti_aim_mode == "LEFT" then
+        offset = anti_aim_angle
+
+    elseif anti_aim_mode == "SPIN" then
+        if now >= anti_aim_next_update then
+            local steps = math.floor(
+                (now - anti_aim_next_update)
+                / ANTI_AIM_SPIN_INTERVAL
+            ) + 1
+
+            anti_aim_spin_angle =
+                anti_aim_spin_angle
+                - (ANTI_AIM_SPIN_STEP * steps)
+
+            anti_aim_spin_angle =
+                (anti_aim_spin_angle + 180) % 360 - 180
+
+            anti_aim_next_update =
+                anti_aim_next_update
+                + steps * ANTI_AIM_SPIN_INTERVAL
+        end
+
+        offset = anti_aim_spin_angle
+
+    elseif anti_aim_mode == "JITTER" then
+        if now >= anti_aim_next_update then
+            local steps = math.floor(
+                (now - anti_aim_next_update)
+                / ANTI_AIM_JITTER_INTERVAL
+            ) + 1
+
+            if steps % 2 == 1 then
+                anti_aim_jitter_side =
+                    -anti_aim_jitter_side
+            end
+
+            anti_aim_next_update =
+                anti_aim_next_update
+                + steps * ANTI_AIM_JITTER_INTERVAL
+        end
+
+        offset =
+            anti_aim_jitter_side * ANTI_AIM_JITTER_ANGLE
+    end
+
+    if anti_aim_last_mode ~= anti_aim_mode
+        or anti_aim_last_offset ~= offset then
+        apply_yaw_offset(offset)
+    end
+
+    anti_aim_last_mode = anti_aim_mode
+end
+
+--========================================================
+-- SNAPSHOT: данные врагов и игрока копируются раз в N кадров
 --========================================================
 
 local snap, snap_n = {}, 0
-local hud = { hp = "", armor = "", speed = "", ammo = "" }
+local me_c = { valid = false, x = nil, z = nil }
+local hud = {
+    hp = "", armor = "", speed = "", ammo = "",
+    target = "TARGET: NONE", status = ""
+}
+
+local function refresh_me()
+    local me = get_local()
+    if not me then
+        me_c.valid = false
+        return
+    end
+
+    me_c.valid = true
+    me_c.x, me_c.z = num(me.x, nil), num(me.z, nil)
+
+    hud.hp = "HP: " .. floor(num(me.hp, 0))
+    hud.armor = "ARMOR: " .. floor(num(me.armor, 0))
+    hud.speed = "SPEED: " .. floor(num(me.speed, 0))
+    hud.ammo = floor(num(me.ammo, 0)) .. " / " .. floor(num(me.reserve, 0))
+    hud.ammo_only = "AMMO: " .. hud.ammo
+end
+
+local function by_dist(a, b) return a.d < b.d end
 
 local function refresh_snapshot()
     local players = get_players()
     local n = 0
     local lim = max_distance
-    local need_crouch = quality >= 3 and bot2d_enabled
-    local need_name = name_enabled and true or false
+    local need_name = name_enabled or (expanded_hud_enabled and hud_show_target)
 
     for i = 1, #players do
         local p = players[i]
@@ -180,10 +405,6 @@ local function refresh_snapshot()
                     e.vis = p.visible and true or false
                     e.idx = i
                     if need_name then e.name = p.name end
-                    if need_crouch then
-                        e.crouch = p.crouching == true or p.is_crouching == true
-                            or p.ducking == true or p.stance == "crouch"
-                    end
                 end
             end
         end
@@ -191,64 +412,42 @@ local function refresh_snapshot()
 
     for k = n + 1, #snap do snap[k] = nil end
     snap_n = n
-    if n > 1 then sort(snap, function(a, b) return a.d < b.d end) end
+    if n > 1 then sort(snap, by_dist) end
 
-    if info_enabled or ammo_hud_enabled then
-        local me = get_local()
-        if me then
-            hud.hp = "HP: " .. floor(num(me.hp, 0))
-            hud.armor = "ARMOR: " .. floor(num(me.armor, 0))
-            hud.speed = "SPEED: " .. floor(num(me.speed, 0))
-            hud.ammo = floor(num(me.ammo, 0)) .. " / " .. floor(num(me.reserve, 0))
-            hud.valid = true
-        else
-            hud.valid = false
+    -- подпись цели для расширенного HUD
+    local t = "TARGET: NONE"
+    if locked_uid ~= nil then
+        for k = 1, n do
+            local e = snap[k]
+            if e.uid == locked_uid then
+                t = "TARGET: " .. (e.name ~= nil and tostring(e.name) or "?")
+                break
+            end
         end
     end
+    hud.target = t
 end
 
 --========================================================
--- PER-BOT CACHE
+-- PER-BOT LABEL CACHE
 --========================================================
 
 local bots = {}
 
-local function get_bot(e)
+local function bot_labels(e)
     local key = e.uid ~= nil and e.uid or e.idx
     local s = bots[key]
     if not s then
-        s = { px = 0, py = 0, pz = 0, speed = 0, phase = 0, mframe = -10,
-              hp = -1, dd = -2, flags = -1 }
+        s = { hp = -1, dd = -2, flags = -1 }
         bots[key] = s
     end
     s.seen = frame_id
-    return s
-end
 
-local function bot_motion(s, e)
-    local x, y, z = e.x, e.y, e.z
-    if not (x and y and z) then return false end
-
-    if s.mframe ~= frame_id - 1 then
-        s.px, s.py, s.pz, s.speed = x, y, z, 0
-    else
-        local dx, dy, dz = x - s.px, y - s.py, z - s.pz
-        s.speed = s.speed * 0.65 + sqrt(dx * dx + dy * dy + dz * dz) * 0.35
-        s.px, s.py, s.pz = x, y, z
-    end
-    s.mframe = frame_id
-
-    local moving = s.speed > 0.015
-    if moving then s.phase = s.phase + clamp(s.speed * 8, 0.08, 0.9) end
-    return moving
-end
-
-local function bot_labels(s, e)
     local hp = floor(e.hp)
     local dd = floor(e.d)
     local flags = (name_enabled and 1 or 0) + (distance_enabled and 2 or 0) + (esp_enabled and 4 or 0)
 
-    if s.hp == hp and s.dd == dd and s.flags == flags then return end
+    if s.hp == hp and s.dd == dd and s.flags == flags then return s end
     s.hp, s.dd, s.flags = hp, dd, flags
 
     s.name_s = e.name ~= nil and tostring(e.name) or "?"
@@ -260,6 +459,7 @@ local function bot_labels(s, e)
     if distance_enabled then n = n + 1; parts[n] = s.dist_s end
     if esp_enabled then n = n + 1; parts[n] = s.hp_s end
     s.combo = n > 0 and table.concat(parts, " | ") or nil
+    return s
 end
 
 local function cleanup_bots()
@@ -272,50 +472,6 @@ end
 -- DRAW PARTS
 --========================================================
 
-local function draw_bot_2d(cx, head_y, feet_y, r, g, b, moving, phase, crouch)
-    local h = feet_y - head_y
-    local hr = clamp(h * 0.075 * bot_size, 3, 10)
-    local shoulder_y = head_y + h * (crouch and 0.31 or 0.24)
-    local hip_y = head_y + h * (crouch and 0.69 or 0.60)
-    local torso_w = h * 0.19 * bot_size
-    local shoulder_w = h * 0.17 * bot_size
-    local leg_len = max(3, feet_y - hip_y)
-    local arm_len = h * 0.25 * bot_size
-
-    local swing = moving and sin(phase) or 0
-    local arm_swing = moving and sin(phase + pi) * 0.17 or 0
-
-    d_circle(cx, head_y + hr, hr, r, g, b, 210, true, 1)
-    d_rect(cx - torso_w * 0.5, shoulder_y, torso_w, max(2, hip_y - shoulder_y),
-        r, g, b, 210, true, 0, 1)
-
-    local arm_drop = arm_len * (crouch and 0.75 or 1)
-    local hand_dx = arm_len * sin(arm_swing + 0.35)
-    local hand_y = shoulder_y + arm_drop * cos(arm_swing)
-    local aw = max(2, h * 0.055)
-    d_line(cx - shoulder_w, shoulder_y, cx - shoulder_w - hand_dx, hand_y, r, g, b, 210, aw)
-    d_line(cx + shoulder_w, shoulder_y, cx + shoulder_w + hand_dx, hand_y, r, g, b, 210, aw)
-
-    local stride = swing * leg_len * (crouch and 0.12 or 0.25)
-    local knee_y = hip_y + leg_len * (crouch and 0.45 or 0.52)
-    local lw = max(2, h * 0.065)
-    local lx, rx = cx - torso_w * 0.22, cx + torso_w * 0.22
-
-    d_line(lx, hip_y, lx + stride, knee_y, r, g, b, 210, lw)
-    d_line(lx + stride, knee_y, lx + stride * 1.35, feet_y, r, g, b, 210, lw)
-    d_line(rx, hip_y, rx - stride, knee_y, r, g, b, 210, lw)
-    d_line(rx - stride, knee_y, rx - stride * 1.35, feet_y, r, g, b, 210, lw)
-end
-
-local function draw_chinese_hat(cx, head_y, box_h, r, g, b)
-    local width = clamp(box_h * 0.42, 12, 42)
-    local top_y = head_y - width * 0.34
-    local brim_y = head_y - width * 0.08
-    d_line(cx - width, brim_y, cx + width, brim_y, r, g, b, 255, 2.5)
-    d_line(cx - width * 0.78, brim_y, cx, top_y, r, g, b, 255, 2)
-    d_line(cx, top_y, cx + width * 0.78, brim_y, r, g, b, 255, 2)
-end
-
 local function draw_health_bar(x, y, h, hp)
     hp = clamp(hp, 0, 100)
     local fill_h = h * (hp / 100)
@@ -325,23 +481,13 @@ local function draw_health_bar(x, y, h, hp)
         clamp(floor(hp * 2.35), 0, 255), 70, 255, true, 1)
 end
 
---========================================================
--- SNOW / EFFECTS (только качество 3)
---========================================================
-
-local snow = {}
-local snow_yaw, snow_pitch = nil, nil
-local snow_shift_x, snow_shift_y = 0, 0
-local SNOW_COUNT = 30
-
-for i = 1, SNOW_COUNT do
-    snow[i] = {
-        x = (i * 73.17) % 1,
-        y = (i * 37.91) % 1,
-        size = 1 + (i % 3) * 0.65,
-        speed = 0.0015 + (i % 5) * 0.00055,
-        drift = ((i % 7) - 3) * 0.00012
-    }
+local function draw_chinese_hat(cx, head_y, box_h, r, g, b)
+    local width = clamp(box_h * 0.42, 12, 42)
+    local top_y = head_y - width * 0.34
+    local brim_y = head_y - width * 0.08
+    d_line(cx - width, brim_y, cx + width, brim_y, r, g, b, 255, 2.5)
+    d_line(cx - width * 0.78, brim_y, cx, top_y, r, g, b, 255, 2)
+    d_line(cx, top_y, cx + width * 0.78, brim_y, r, g, b, 255, 2)
 end
 
 local function draw_snow(w, h)
@@ -383,6 +529,7 @@ local function draw_crosshair(w, h)
     d_line(cx + 5, cy, cx + 14, cy, 190, 100, 255, 255, 2)
     d_line(cx, cy - 14, cx, cy - 5, 190, 100, 255, 255, 2)
     d_line(cx, cy + 5, cx, cy + 14, 190, 100, 255, 255, 2)
+    d_circle(cx, cy, 1.5, 255, 255, 255, 255, true, 1)
 end
 
 --========================================================
@@ -423,15 +570,14 @@ local function draw_enemy(e, w, h)
     if e.vis then r, g, b = visible_r, visible_g, visible_b end
 
     local q = quality
-    local s = get_bot(e)
 
-    -- ---- quality 1: только рамка + подпись ----
+    -- quality 1: рамка + подпись
     if esp_enabled and wallhack_enabled then
         d_rect(hx - half_w, top_y, box_w, box_h, r, g, b, 255, false, 0, 1.8)
     end
 
     if name_enabled or distance_enabled or esp_enabled then
-        bot_labels(s, e)
+        local s = bot_labels(e)
 
         if q >= 3 then
             local label_y = top_y - 16
@@ -453,9 +599,7 @@ local function draw_enemy(e, w, h)
 
     if q < 2 then return end
 
-    -- ---- quality 2: + заливка, здоровье, скелет, маркер головы ----
-    local marker_x, marker_y = hx + esp_head_offset_x, hy + esp_head_offset_y
-
+    -- quality 2: + заливка и здоровье
     if chams_enabled then
         d_rect(hx - half_w, top_y, box_w, box_h, r, g, b, 65, true, 0, 1)
     end
@@ -464,39 +608,76 @@ local function draw_enemy(e, w, h)
         draw_health_bar(hx - half_w - 7, top_y, box_h, e.hp)
     end
 
-    if skeleton_enabled then
-        local sr, sg, sb = skeleton_r, skeleton_g, skeleton_b
-        local hip = top_y + box_h * 0.60
-        d_line(marker_x, marker_y, hx, hip, sr, sg, sb, 230, 1.5)
+    if q >= 3 and hat_enabled then
+        draw_chinese_hat(hx, top_y, box_h, r, g, b)
+    end
+end
 
-        if box_h >= 40 then
-            local sy = top_y + box_h * 0.23
-            local sw = box_w * 0.48
-            local sw2 = sw * 0.75
-            d_line(hx - sw, sy, hx + sw, sy, sr, sg, sb, 230, 1.5)
-            d_line(hx - sw, sy, hx - sw2, hip, sr, sg, sb, 230, 1.5)
-            d_line(hx + sw, sy, hx + sw2, hip, sr, sg, sb, 230, 1.5)
-            d_line(hx - sw2, hip, hx + sw2, hip, sr, sg, sb, 230, 1.5)
-            d_line(hx - box_w * 0.18, hip, hx - box_w * 0.28, bottom_y, sr, sg, sb, 230, 1.5)
-            d_line(hx + box_w * 0.18, hip, hx + box_w * 0.28, bottom_y, sr, sg, sb, 230, 1.5)
+--========================================================
+-- RADAR (по снимку данных)
+--========================================================
+
+local function draw_radar(w, h)
+    if not radar_enabled or not me_c.valid then return end
+
+    local mx, mz = me_c.x, me_c.z
+    if mx == nil or mz == nil then return end
+
+    local size = clamp(num(radar_size, 130), 70, 220)
+    local radius = size * 0.5
+
+    local cx = clamp(radar_x, radius + 5, w - radius - 5)
+    local cy = clamp(radar_y, radius + 20, h - radius - 20)
+
+    local range = clamp(num(radar_range, 40), 10, 100)
+
+    local yaw = num((camera.get_angles()), 0)
+
+    d_circle(cx, cy, radius, 15, 12, 24, 225, true, 1)
+    d_circle(cx, cy, radius, 190, 100, 255, 255, false, 2)
+
+    if quality >= 2 then
+        d_circle(cx, cy, radius * 0.66, 100, 80, 130, 150, false, 1)
+        d_circle(cx, cy, radius * 0.33, 100, 80, 130, 150, false, 1)
+        d_line(cx - radius, cy, cx + radius, cy, 100, 80, 130, 150, 1)
+        d_line(cx, cy - radius, cx, cy + radius, 100, 80, 130, 150, 1)
+    end
+
+    d_line(cx, cy, cx, cy - radius + 8, 190, 100, 255, 255, 2)
+    d_circle(cx, cy, 4, 80, 255, 140, 255, true, 1)
+
+    -- sin/cos и масштаб считаем один раз, а не для каждого игрока
+    local angle = rad(yaw)
+    local ca, sa = cos(angle), sin(angle)
+    local scale = radius / range
+    local range2 = range * range
+    local lo_x, hi_x = cx - radius + 5, cx + radius - 5
+    local lo_y, hi_y = cy - radius + 5, cy + radius - 5
+
+    for i = 1, snap_n do
+        local e = snap[i]
+        local ex, ez = e.x, e.z
+
+        if ex and ez then
+            local dx, dz = ex - mx, ez - mz
+
+            if dx * dx + dz * dz <= range2 then
+                local rx = dx * ca - dz * sa
+                local rz = dx * sa + dz * ca
+
+                local dot_x = clamp(cx + rx * scale, lo_x, hi_x)
+                local dot_y = clamp(cy + rz * scale, lo_y, hi_y)
+
+                if e.vis then
+                    d_circle(dot_x, dot_y, 4, 255, 150, 80, 255, true, 1)
+                else
+                    d_circle(dot_x, dot_y, 4, 255, 70, 100, 255, true, 1)
+                end
+            end
         end
     end
 
-    if esp_head_enabled then
-        d_circle(marker_x, marker_y, esp_head_size, skeleton_r, skeleton_g, skeleton_b, 240, false, 1.8)
-    end
-
-    if q < 3 then return end
-
-    -- ---- quality 3: + 2D модель, шляпа ----
-    if bot2d_enabled and box_h >= 50 then
-        local moving = bot_motion(s, e)
-        draw_bot_2d(hx, top_y, bottom_y, r, g, b, moving, s.phase, e.crouch)
-    end
-
-    if hat_enabled then
-        draw_chinese_hat(hx, top_y, box_h, r, g, b)
-    end
+    d_text(cx, cy + radius + 7, "RADAR", 190, 130, 255, 255, 0.8, true)
 end
 
 --========================================================
@@ -554,8 +735,14 @@ local function run_aimbot(me)
     if not (tx and ty and tz) then return end
 
     local dx, dy, dz = tx - mx, ty - my, tz - mz
-    local t = clamp((target.d - AIM_MIN_DIST) / AIM_DIST_RANGE, 0, 1)
-    local offset = AIM_OFF_MIN + AIM_OFF_DELTA * t
+
+    -- FIXED DYNAMIC AIM OFFSET (те же калибровочные значения)
+    local offset = aim_offset_min
+    if dynamic_offset_enabled and aim_offset_max_distance > aim_offset_min_distance then
+        local t = clamp((target.d - aim_offset_min_distance)
+            / (aim_offset_max_distance - aim_offset_min_distance), 0, 1)
+        offset = aim_offset_min + (aim_offset_max - aim_offset_min) * t
+    end
 
     local target_yaw = deg(atan2(dx, dz))
     local target_pitch = -deg(atan2(dy, sqrt(dx * dx + dz * dz))) + offset
@@ -581,7 +768,7 @@ local function run_rcs(me)
 end
 
 --========================================================
--- MOVEMENT / FOV (применяются только при изменении)
+-- MOVEMENT (применяется только при изменении)
 --========================================================
 
 local mv_cache = {}
@@ -599,21 +786,6 @@ local function apply_movement()
     mv_set(122, airstrafe_enabled and 1 or 0)
     mv_set(150, airstrafe_power)
     mv_set(761, edgejump_enabled and 1 or 0)
-end
-
-local function apply_camera_fov()
-    if custom_fov_enabled then
-        if original_fov == nil then original_fov = camera.fov() end
-        if applied_fov ~= custom_fov then
-            camera.fov(custom_fov)
-            applied_fov = custom_fov
-        end
-        fov_was_changed = true
-    elseif fov_was_changed then
-        if original_fov ~= nil then camera.fov(original_fov) end
-        fov_was_changed = false
-        applied_fov = nil
-    end
 end
 
 --========================================================
@@ -685,146 +857,206 @@ end
 --========================================================
 
 local function menu_visuals()
-    ui.label("v12_visual_title", "✦ VISUALS / ВИЗУАЛЫ")
+    ui.label("v17_visual_title", "✦ VISUALS / ВИЗУАЛЫ")
 
-    esp_enabled = ui.checkbox("v12_esp", "ESP: Рамки", esp_enabled)
-    wallhack_enabled = ui.checkbox("v12_wallhack", "ESP: Сквозь стены", wallhack_enabled)
-    skeleton_enabled = ui.checkbox("v12_skeleton", "ESP: Скелет (кач. 2+)", skeleton_enabled)
-    chams_enabled = ui.checkbox("v12_chams", "ESP: Заливка (кач. 2+)", chams_enabled)
-    bot2d_enabled = ui.checkbox("v12_bot2d", "ESP: 2D модели (кач. 3)", bot2d_enabled)
-    hat_enabled = ui.checkbox("v12_hat", "ESP: Шляпы (кач. 3)", hat_enabled)
-    offscreen_enabled = ui.checkbox("v12_offscreen", "ESP: Стрелки (кач. 2+)", offscreen_enabled)
-    healthbar_enabled = ui.checkbox("v12_healthbar", "ESP: Здоровье (кач. 2+)", healthbar_enabled)
-    distance_enabled = ui.checkbox("v12_distance", "ESP: Дистанция", distance_enabled)
-    name_enabled = ui.checkbox("v12_name", "ESP: Имена", name_enabled)
-    info_enabled = ui.checkbox("v12_info", "Информационная панель", info_enabled)
-    ammo_hud_enabled = ui.checkbox("v12_ammo_hud", "HUD: Боеприпасы", ammo_hud_enabled)
-    watermark_enabled = ui.checkbox("v12_watermark", "Watermark Telegram", watermark_enabled)
-    snow_enabled = ui.checkbox("v12_snow", "2D снег (кач. 3)", snow_enabled)
-    glitch_enabled = ui.checkbox("v12_glitch", "Glitch эффект (кач. 3)", glitch_enabled)
-    crosshair_enabled = ui.checkbox("v12_crosshair", "Кастомный прицел", crosshair_enabled)
+    esp_enabled = ui.checkbox("v17_esp", "ESP: Рамки", esp_enabled)
+    wallhack_enabled = ui.checkbox("v17_wallhack", "ESP: Сквозь стены", wallhack_enabled)
+    chams_enabled = ui.checkbox("v17_chams", "ESP: Заливка (кач. 2+)", chams_enabled)
+    hat_enabled = ui.checkbox("v17_hat", "ESP: Китайские шляпы (кач. 3)", hat_enabled)
+    offscreen_enabled = ui.checkbox("v17_offscreen", "ESP: Стрелки вне экрана (кач. 2+)", offscreen_enabled)
+    healthbar_enabled = ui.checkbox("v17_healthbar", "ESP: Здоровье (кач. 2+)", healthbar_enabled)
+    distance_enabled = ui.checkbox("v17_distance", "ESP: Дистанция", distance_enabled)
+    name_enabled = ui.checkbox("v17_name", "ESP: Имена", name_enabled)
+    info_enabled = ui.checkbox("v17_info", "Информационная панель", info_enabled)
+    ammo_hud_enabled = ui.checkbox("v17_ammo_hud", "HUD: Боеприпасы", ammo_hud_enabled)
+    watermark_enabled = ui.checkbox("v17_watermark", "Watermark Telegram", watermark_enabled)
+    snow_enabled = ui.checkbox("v17_snow", "2D снег (кач. 3)", snow_enabled)
+    glitch_enabled = ui.checkbox("v17_glitch", "Glitch эффект (кач. 3)", glitch_enabled)
+    crosshair_enabled = ui.checkbox("v17_crosshair", "Кастомный прицел", crosshair_enabled)
 
-    max_distance = ui.slider("v12_maxdist", "ESP: Макс. дистанция", 100, 5000, max_distance)
-    bot_size = ui.slider("v12_botsize", "Размер 2D модели", 0.5, 2.0, bot_size)
+    max_distance = ui.slider("v17_maxdist", "ESP: Максимальная дистанция", 100, 5000, max_distance)
 
-    ui.label("v12_head_title", "✦ ESP HEAD POSITION")
-    esp_head_enabled = ui.checkbox("v12_head_enabled", "Показывать маркер головы", esp_head_enabled)
-    esp_head_offset_x = ui.slider("v12_head_x", "ESP Head X", -50, 50, esp_head_offset_x)
-    esp_head_offset_y = ui.slider("v12_head_y", "ESP Head Y", -50, 50, esp_head_offset_y)
-    esp_head_size = ui.slider("v12_head_size", "ESP Head: Размер", 2, 20, esp_head_size)
+    ui.label("v17_radar_title", "✦ RADAR / РАДАР")
+    radar_enabled = ui.checkbox("v17_radar", "Включить радар", radar_enabled)
+    radar_size = ui.slider("v17_radar_size", "Размер радара", 70, 220, radar_size)
+    radar_range = ui.slider("v17_radar_range", "Дальность радара", 10, 100, radar_range)
+end
+
+-- МЕНЮ АНТИ-АИМА БЕЗ ИЗМЕНЕНИЙ
+local function menu_anti_aim()
+    ui.label("v17_aa_title", "✦ ANTI-AIM / АНТИ-АИМ")
+
+    ui.label(
+        "v17_aa_current",
+        "ТЕКУЩИЙ РЕЖИМ: " .. anti_aim_mode
+    )
+
+    if ui.button("v17_aa_right", "RIGHT / ВПРАВО") then
+        set_anti_aim_mode("RIGHT")
+    end
+
+    if ui.button("v17_aa_left", "LEFT / ВЛЕВО") then
+        set_anti_aim_mode("LEFT")
+    end
+
+    if ui.button("v17_aa_spin", "SPIN / ВРАЩЕНИЕ") then
+        set_anti_aim_mode("SPIN")
+    end
+
+    if ui.button("v17_aa_jitter", "JITTER / ДЁРГАНИЕ") then
+        set_anti_aim_mode("JITTER")
+    end
+
+    if ui.button("v17_aa_off", "OFF / ВЫКЛЮЧИТЬ") then
+        set_anti_aim_mode("OFF")
+    end
+
+    ui.label("v17_aa_angle_title", "✦ MANUAL ANGLE")
+
+    anti_aim_angle = ui.slider(
+        "v17_aa_angle",
+        "Угол RIGHT / LEFT",
+        10, 180, anti_aim_angle
+    )
+
+    ui.label(
+        "v17_aa_right_info",
+        "RIGHT: -" .. tostring(anti_aim_angle) .. "°"
+    )
+
+    ui.label(
+        "v17_aa_left_info",
+        "LEFT: +" .. tostring(anti_aim_angle) .. "°"
+    )
+
+    ui.label(
+        "v17_aa_spin_info",
+        "SPIN: -35° каждые 0.2 секунды"
+    )
+
+    ui.label(
+        "v17_aa_jitter_info",
+        "JITTER: +90° / -90° каждые 0.1 секунды"
+    )
+
+    ui.label(
+        "v17_aa_note",
+        "OFF сбрасывает overrides через reset_overrides()"
+    )
 end
 
 local function menu_aim()
-    ui.label("v12_aim_title", "✦ AIM / НАВЕДЕНИЕ")
+    ui.label("v17_aim_title", "✦ AIM / НАВЕДЕНИЕ")
 
-    aimbot_enabled = ui.checkbox("v12_aim", "AIMBOT: Включить", aimbot_enabled)
-    fov_circle_enabled = ui.checkbox("v12_fovcircle", "Показывать FOV круг", fov_circle_enabled)
-    aim_smooth = ui.slider("v12_smooth", "Плавность", 0.05, 1.0, aim_smooth)
-    aim_fov = ui.slider("v12_aimfov", "Радиус FOV", 50, 800, aim_fov)
-    aim_target_head = ui.checkbox("v12_head", "Целиться в голову", aim_target_head)
-    aim_visible_only = ui.checkbox("v12_visible", "Только видимые цели", aim_visible_only)
+    aimbot_enabled = ui.checkbox("v17_aim", "AIMBOT: Включить", aimbot_enabled)
+    fov_circle_enabled = ui.checkbox("v17_fovcircle", "Показывать FOV круг", fov_circle_enabled)
 
-    ui.label("v15_offset_title", "✦ FIXED AIM OFFSET (LOCKED)")
-    ui.label("v15_offset_min", "3.1 → 3.366 | 32.2 → 0.240 (авто)")
+    aim_smooth = ui.slider("v17_smooth", "Плавность", 0.05, 1.0, aim_smooth)
+    aim_fov = ui.slider("v17_aimfov", "Радиус FOV", 50, 800, aim_fov)
 
-    ui.label("v12_rcs_title", "RCS / КОНТРОЛЬ ОТДАЧИ")
-    rcs_enabled = ui.checkbox("v12_rcs", "RCS: Включить", rcs_enabled)
-    rcs_pull = ui.slider("v12_rcspull", "Сила компенсации", 0.1, 3.0, rcs_pull)
+    aim_target_head = ui.checkbox("v17_head", "Целиться в голову", aim_target_head)
+    aim_visible_only = ui.checkbox("v17_visible", "Только видимые цели", aim_visible_only)
+
+    ui.label("v17_offset_title", "✦ FIXED AIM OFFSET (LOCKED)")
+    ui.label("v17_offset_min", "3.1 → 3.366 | 32.2 → 0.240 (авто)")
+
+    menu_anti_aim()
+
+    ui.label("v17_rcs_title", "RCS / КОНТРОЛЬ ОТДАЧИ")
+    rcs_enabled = ui.checkbox("v17_rcs", "RCS: Включить", rcs_enabled)
+    rcs_pull = ui.slider("v17_rcspull", "Сила компенсации", 0.1, 3.0, rcs_pull)
 end
 
 local function menu_movement()
-    ui.label("v12_move_title", "✦ MOVEMENT / ПЕРЕДВИЖЕНИЕ")
+    ui.label("v17_move_title", "✦ MOVEMENT / ПЕРЕДВИЖЕНИЕ")
 
-    airjump_enabled = ui.checkbox("v12_airjump", "Air Jump", airjump_enabled)
-    air_control_enabled = ui.checkbox("v12_aircontrol", "Air Control", air_control_enabled)
-    airstrafe_enabled = ui.checkbox("v12_airstrafe", "Air Strafe", airstrafe_enabled)
-    airstrafe_power = ui.slider("v12_strafepower", "Air Strafe: Сила", 0.1, 5.0, airstrafe_power)
-    edgejump_enabled = ui.checkbox("v12_edgejump", "Edge Jump", edgejump_enabled)
+    airjump_enabled = ui.checkbox("v17_airjump", "Air Jump", airjump_enabled)
+    air_control_enabled = ui.checkbox("v17_aircontrol", "Air Control", air_control_enabled)
+    airstrafe_enabled = ui.checkbox("v17_airstrafe", "Air Strafe", airstrafe_enabled)
+    airstrafe_power = ui.slider("v17_strafepower", "Air Strafe: Сила", 0.1, 5.0, airstrafe_power)
+    edgejump_enabled = ui.checkbox("v17_edgejump", "Edge Jump", edgejump_enabled)
 end
 
 local function menu_misc()
-    ui.label("v12_misc_title", "✦ MISC / ДОПОЛНИТЕЛЬНО")
-
-    custom_fov_enabled = ui.checkbox("v12_customfov", "Изменить FOV камеры", custom_fov_enabled)
-    custom_fov = ui.slider("v12_fovvalue", "Значение FOV", 60, 120, custom_fov)
-
-    ui.label("v12_bot_title", "BOT CONTROL / УПРАВЛЕНИЕ БОТАМИ")
+    ui.label("v17_misc_title", "✦ MISC / ДОПОЛНИТЕЛЬНО")
+    ui.label("v17_bot_title", "BOT CONTROL / УПРАВЛЕНИЕ БОТАМИ")
 
     refresh_bot_list()
 
-    selected_bot = ui.combo("v12_botselect", "Выбрать бота", bot_list, selected_bot)
+    selected_bot = ui.combo("v17_botselect", "Выбрать бота", bot_list, selected_bot)
     selected_bot = clamp(num(selected_bot, 1), 1, #bot_list)
 
-    if ui.button("v12_freeze", "ЗАМОРОЗИТЬ ВЫБРАННОГО") then freeze_selected_bot(true) end
-    if ui.button("v12_unfreeze", "РАЗМОРОЗИТЬ ВЫБРАННОГО") then freeze_selected_bot(false) end
-    if ui.button("v12_killall", "УБИТЬ ВСЕХ БОТОВ") then kill_all_bots() end
-    if ui.button("v12_teleport", "ТЕЛЕПОРТ К БОТУ") then teleport_to_bot() end
+    if ui.button("v17_freeze", "ЗАМОРОЗИТЬ ВЫБРАННОГО") then freeze_selected_bot(true) end
+    if ui.button("v17_unfreeze", "РАЗМОРОЗИТЬ ВЫБРАННОГО") then freeze_selected_bot(false) end
+    if ui.button("v17_killall", "УБИТЬ ВСЕХ БОТОВ") then kill_all_bots() end
+    if ui.button("v17_teleport", "ТЕЛЕПОРТ К БОТУ") then teleport_to_bot() end
+
+    ui.label("v17_hud_title", "✦ EXPANDED HUD")
+    expanded_hud_enabled = ui.checkbox("v17_hud", "Расширенный HUD", expanded_hud_enabled)
+    hud_show_resources = ui.checkbox("v17_hud_resources", "Ресурсы игрока", hud_show_resources)
+    hud_show_target = ui.checkbox("v17_hud_target", "Информация о цели", hud_show_target)
+    hud_show_status = ui.checkbox("v17_hud_status", "Статус AIM / RCS / ANTI-AIM", hud_show_status)
 end
 
 local function menu_colors()
-    ui.label("v12_colors_title", "✦ COLORS / ЦВЕТА")
+    ui.label("v17_colors_title", "✦ COLORS / ЦВЕТА")
 
-    esp_r = ui.slider("v12_espr", "ESP: Red", 0, 255, esp_r)
-    esp_g = ui.slider("v12_espg", "ESP: Green", 0, 255, esp_g)
-    esp_b = ui.slider("v12_espb", "ESP: Blue", 0, 255, esp_b)
+    esp_r = ui.slider("v17_espr", "ESP: Red", 0, 255, esp_r)
+    esp_g = ui.slider("v17_espg", "ESP: Green", 0, 255, esp_g)
+    esp_b = ui.slider("v17_espb", "ESP: Blue", 0, 255, esp_b)
 
-    visible_r = ui.slider("v12_visr", "Visible: Red", 0, 255, visible_r)
-    visible_g = ui.slider("v12_visg", "Visible: Green", 0, 255, visible_g)
-    visible_b = ui.slider("v12_visb", "Visible: Blue", 0, 255, visible_b)
-
-    skeleton_r = ui.slider("v12_skelr", "Skeleton: Red", 0, 255, skeleton_r)
-    skeleton_g = ui.slider("v12_skelg", "Skeleton: Green", 0, 255, skeleton_g)
-    skeleton_b = ui.slider("v12_skelb", "Skeleton: Blue", 0, 255, skeleton_b)
+    visible_r = ui.slider("v17_visr", "Visible: Red", 0, 255, visible_r)
+    visible_g = ui.slider("v17_visg", "Visible: Green", 0, 255, visible_g)
+    visible_b = ui.slider("v17_visb", "Visible: Blue", 0, 255, visible_b)
 end
 
 local PRESETS = {
-    { quality = 1, max_distance = 800,  bot_size = 0.8, interval = 3 },
-    { quality = 2, max_distance = 2000, bot_size = 1.0, interval = 2 },
-    { quality = 3, max_distance = 4000, bot_size = 1.2, interval = 1 },
+    { quality = 1, max_distance = 800,  interval = 3 },
+    { quality = 2, max_distance = 2000, interval = 2 },
+    { quality = 3, max_distance = 4000, interval = 1 },
 }
 local PRESET_NAMES = { "LOW FPS", "BALANCED", "HIGH QUALITY" }
 
 local function apply_preset(value)
     local pr = PRESETS[value]
     if not pr then return end
-    quality, max_distance, bot_size, data_interval = pr.quality, pr.max_distance, pr.bot_size, pr.interval
+    quality, max_distance, data_interval = pr.quality, pr.max_distance, pr.interval
 end
 
 local function menu_settings()
-    ui.label("v12_settings_title", "✦ SETTINGS / НАСТРОЙКИ")
+    ui.label("v17_settings_title", "✦ SETTINGS / НАСТРОЙКИ")
 
-    preset = ui.combo("v12_preset", "Графический пресет", PRESET_NAMES, preset)
+    preset = ui.combo("v17_preset", "Графический пресет", PRESET_NAMES, preset)
 
-    if ui.button("v12_apply_preset", "ПРИМЕНИТЬ ПРЕСЕТ") then
+    if ui.button("v17_apply_preset", "ПРИМЕНИТЬ ПРЕСЕТ") then
         apply_preset(preset)
         cheat.notify("Пресет применён")
     end
 
-    data_interval = floor(ui.slider("v16_interval", "Обновление данных (кадры)", 1, 5, data_interval))
-    show_debug = ui.checkbox("v12_debug", "Debug информация", show_debug)
+    data_interval = floor(ui.slider("v17_interval", "Обновление данных (кадры)", 1, 5, data_interval))
+    show_debug = ui.checkbox("v17_debug", "Debug информация", show_debug)
 
-    if ui.button("v12_reset_camera", "СБРОСИТЬ КАМЕРУ") then
+    if ui.button("v17_reset_camera", "СБРОСИТЬ КАМЕРУ") then
         camera.reset()
         cheat.notify("Камера сброшена")
     end
 
-    if ui.button("v12_reset_colors", "СБРОСИТЬ ЦВЕТА") then
+    if ui.button("v17_reset_colors", "СБРОСИТЬ ЦВЕТА") then
         esp_r, esp_g, esp_b = 190, 100, 255
         visible_r, visible_g, visible_b = 255, 80, 120
-        skeleton_r, skeleton_g, skeleton_b = 210, 160, 255
         watermark_r, watermark_g, watermark_b = 190, 100, 255
         cheat.notify("Цвета сброшены")
     end
 
-    ui.label("v12_watermark_title", "✦ WATERMARK / ВАТЕРМЕЙКЕР")
-    watermark_r = ui.slider("v12_wmr", "Watermark: Red", 0, 255, watermark_r)
-    watermark_g = ui.slider("v12_wmg", "Watermark: Green", 0, 255, watermark_g)
-    watermark_b = ui.slider("v12_wmb", "Watermark: Blue", 0, 255, watermark_b)
+    ui.label("v17_watermark_title", "✦ WATERMARK / ВАТЕРМЕЙКЕР")
+    watermark_r = ui.slider("v17_wmr", "Watermark: Red", 0, 255, watermark_r)
+    watermark_g = ui.slider("v17_wmg", "Watermark: Green", 0, 255, watermark_g)
+    watermark_b = ui.slider("v17_wmb", "Watermark: Blue", 0, 255, watermark_b)
 
-    ui.label("v12_tester", TESTER_LINE)
-    ui.label("v12_creator", CREATOR_LINE)
-    ui.label("v12_version", VERSION_LINE)
-    ui.label("v12_telegram", TELEGRAM)
+    ui.label("v17_tester", TESTER_LINE)
+    ui.label("v17_creator", CREATOR_LINE)
+    ui.label("v17_version", VERSION_LINE)
+    ui.label("v17_telegram", TELEGRAM)
 end
 
 local page_info_str = "PAGE 1 / 3"
@@ -838,15 +1070,15 @@ end
 local function draw_menu()
     -- свёрнутое меню = 1 виджет за тик
     local was_open = menu_open
-    menu_open = ui.checkbox("v16_menu_open", "⚙ ОТКРЫТЬ МЕНЮ GAME ASSISTANT", menu_open)
+    menu_open = ui.checkbox("v17_menu_open", "⚙ ОТКРЫТЬ МЕНЮ GAME ASSISTANT", menu_open)
     if menu_open ~= was_open then ui.clear() end
     if not menu_open then return end
 
-    ui.label("v12_main_title", MENU_TITLE)
-    ui.label("v12_page_info", page_info_str)
+    ui.label("v17_main_title", MENU_TITLE)
+    ui.label("v17_page_info", page_info_str)
 
-    if ui.button("v12_page_prev", "< НАЗАД") then set_page(max(1, menu_page - 1)); return end
-    if ui.button("v12_page_next", "ДАЛЕЕ >") then set_page(min(3, menu_page + 1)); return end
+    if ui.button("v17_page_prev", "< НАЗАД") then set_page(max(1, menu_page - 1)); return end
+    if ui.button("v17_page_next", "ДАЛЕЕ >") then set_page(min(3, menu_page + 1)); return end
 
     if menu_page == 1 then
         menu_visuals()
@@ -864,10 +1096,38 @@ end
 -- HUD
 --========================================================
 
+local function draw_expanded_hud()
+    if not expanded_hud_enabled or not me_c.valid then return end
+
+    local x, y = 15, 15
+
+    if quality >= 2 then
+        d_rect(x, y, 220, 178, 15, 12, 24, 225, true, 8)
+        d_rect(x, y, 4, 178, 190, 100, 255, 255, true, 0)
+    end
+
+    d_text(x + 13, y + 9, HUD_TITLE, 190, 130, 255, 255, 0.9)
+
+    if hud_show_resources then
+        d_text(x + 13, y + 34, hud.hp, 255, 255, 255, 255, 0.85)
+        d_text(x + 13, y + 53, hud.armor, 180, 190, 255, 255, 0.85)
+        d_text(x + 13, y + 72, hud.speed, 180, 190, 255, 255, 0.85)
+        d_text(x + 13, y + 91, hud.ammo_only, 255, 255, 255, 255, 0.85)
+    end
+
+    if hud_show_target then
+        d_text(x + 13, y + 113, hud.target, 255, 100, 140, 255, 0.8)
+    end
+
+    if hud_show_status then
+        d_text(x + 13, y + 139, hud.status, 190, 130, 255, 255, 0.7)
+    end
+end
+
 local function draw_hud(w, h)
     local q = quality
 
-    if hud.valid then
+    if me_c.valid and not expanded_hud_enabled then
         if info_enabled then
             if q >= 2 then
                 d_rect(15, 15, 190, 128, 15, 12, 24, 215, true, 8)
@@ -917,18 +1177,28 @@ local function on_draw()
     local w, h = draw.screen_size()
     frame_id = frame_id + 1
 
-    -- данные игроков обновляем не каждый кадр
+    -- данные обновляются не каждый кадр
     local interval = data_interval
     if aimbot_enabled and interval > 2 then interval = 2 end
 
     if frame_id % interval == 0 or frame_id == 1 then
+        if info_enabled or ammo_hud_enabled or expanded_hud_enabled or radar_enabled then
+            refresh_me()
+        else
+            me_c.valid = false
+        end
+
         in_match_cached = game.in_match()
+
         if in_match_cached then
             refresh_snapshot()
         else
             snap_n = 0
-            hud.valid = false
         end
+
+        hud.status = "AIM: " .. (aimbot_enabled and "ON" or "OFF")
+            .. " | RCS: " .. (rcs_enabled and "ON" or "OFF")
+            .. " | AA: " .. anti_aim_mode
     end
 
     if quality >= 3 then
@@ -942,13 +1212,17 @@ local function on_draw()
     end
 
     draw_hud(w, h)
+    draw_expanded_hud()
 
     if frame_id % 300 == 0 then cleanup_bots() end
 
-    if not in_match_cached or snap_n == 0 then return end
+    if not in_match_cached then return end
 
-    local limit = MAX_DRAWN[quality] or 8
-    local last = min(snap_n, limit)
+    draw_radar(w, h)
+
+    if snap_n == 0 then return end
+
+    local last = min(snap_n, MAX_DRAWN[quality] or 8)
 
     for k = 1, last do
         draw_enemy(snap[k], w, h)
@@ -971,14 +1245,13 @@ end
 local function on_tick()
     tick_count = tick_count + 1
 
-    if tick_count % 60 == 0 then
-        mv_cache = {}
-        applied_fov = nil
-    end
+    -- раз в ~1 сек. сбрасываем кэш движения (на случай сброса значений игрой)
+    if tick_count % 60 == 0 then mv_cache = {} end
 
     draw_menu()
+
     apply_movement()
-    apply_camera_fov()
+    update_anti_aim()
 
     if not in_match_cached then
         locked_uid = nil
@@ -998,6 +1271,12 @@ local function on_tick()
         last_ammo = 0
     end
 end
+
+--========================================================
+-- START
+--========================================================
+
+refresh_yaw_offset_keys()
 
 cheat.on("tick", on_tick)
 cheat.on("draw", on_draw)
